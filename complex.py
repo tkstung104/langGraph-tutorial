@@ -5,6 +5,7 @@ from langgraph.graph.message import add_messages
 from langchain.chat_models import init_chat_model
 from pydantic import BaseModel, Field
 from typing_extensions import TypedDict
+from langchain_core.messages import BaseMessage
 
 load_dotenv()
 
@@ -26,6 +27,37 @@ class State(TypedDict):
     """
     messages: Annotated[list, add_messages]
     message_type: str | None
+
+def get_recent_history(messages: list, limit: int = 4) -> list:
+    """
+    Lấy ra tối đa 'limit' message gần nhất từ lịch sử.
+    Nếu chưa đủ thì trả về số message hiện có (trừ system nếu cần).
+
+    Args:
+        messages: Danh sách tin nhắn
+        limit: Số lượng message tối đa cần lấy
+
+    Returns:
+        list: Danh sách tin nhắn gần nhất
+    """
+
+    if not messages:
+        return []
+    # Giữ nguyên massage system ở đầu nếu có
+    system_msgs = [
+        msg for msg in messages
+        if (isinstance(msg, dict) and msg.get("role") == "system")
+        or (isinstance(msg, BaseMessage) and getattr(msg, "role", None) == "system")
+    ]
+    # lấy phần hội gần nhất (trừ system)
+    non_system_msgs = [
+        msg for msg in messages
+        if (isinstance(msg, dict) and msg.get("role") != "system")
+        or (isinstance(msg, BaseMessage) and getattr(msg, "role", None) != "system")
+    ]
+    recent_msgs = non_system_msgs[-limit:]
+    
+    return system_msgs + recent_msgs
 
 def _get_content(msg) -> str:
     """
@@ -58,8 +90,7 @@ def classify_message(state: State):
         2. Sử dụng LLM với structured output để phân loại
         3. Trả về kết quả phân loại
     """
-    last_message = state["messages"][-1]
-    user_text = _get_content(last_message)
+    user_text = _get_content(state["messages"][-1])
     classifier = llm.with_structured_output(MessageClassifier)
     result = classifier.invoke([
         {"role": "system", "content": (
@@ -85,7 +116,10 @@ def router(state: State):
         - Nếu message_type là 'emotional' → chuyển đến therapist
         - Nếu message_type là 'logical' → chuyển đến logical agent
     """
-    return {"next": "therapist" if state.get("message_type") == "emotional" else "logical"}
+    message_type = state.get("message_type", "logical")
+    if message_type == "emotional":
+        return {"next": "therapist"}
+    return {"next": "logical"}
 
 def therapist_agent(state: State):
     """
@@ -97,20 +131,26 @@ def therapist_agent(state: State):
     Returns:
         dict: Chứa phản hồi từ therapist agent
     
+    Process:
+        1. Sử dụng get_recent_history() để lấy tối đa 4 tin nhắn gần nhất
+        2. Tạo context với system prompt và lịch sử hội thoại
+        3. Gọi LLM để tạo phản hồi trị liệu
+        4. Trả về phản hồi dưới dạng message
+    
     Behavior:
         - Thể hiện sự đồng cảm và thấu hiểu
         - Đặt câu hỏi khám phá nhẹ nhàng
         - Tránh đưa ra giải pháp logic trừ khi được yêu cầu
         - Tập trung vào cảm xúc và trải nghiệm cá nhân
+        - Dựa trên lịch sử hội thoại gần nhất để duy trì context
     """
-    user_text = _get_content(state["messages"][-1])
-    reply = llm.invoke([
-        {"role": "system", "content": (
-            "You are a compassionate therapist. Show empathy, validate feelings, ask gentle probing questions. "
-            "Avoid giving logical how-to solutions unless asked."
-        )},
-        {"role": "user", "content": user_text}
-    ])
+    
+    recent_history = get_recent_history(state["messages"], limit=4)
+    messages_for_llm = [{"role": "system", "content": (
+        "You are a compassionate therapist. Show empathy, validate feelings, ask gentle probing questions. "
+        "Avoid giving logical how-to solutions unless asked."
+    )}] + recent_history
+    reply = llm.invoke(messages_for_llm)
     # Trả về dict để thống nhất định dạng
     return {"messages": [{"role": "assistant", "content": _get_content(reply)}]}
 
@@ -124,21 +164,27 @@ def logical_agent(state: State):
     Returns:
         dict: Chứa phản hồi từ logical agent
     
+    Process:
+        1. Sử dụng get_recent_history() để lấy tối đa 4 tin nhắn gần nhất
+        2. Tạo context với system prompt và lịch sử hội thoại
+        3. Gọi LLM để tạo phản hồi logic
+        4. Trả về phản hồi dưới dạng message
+    
     Behavior:
         - Cung cấp thông tin thực tế và chính xác
         - Phản hồi ngắn gọn và có cấu trúc
         - Đưa ra các bước thực hiện cụ thể
         - Tránh đề cập đến cảm xúc
         - Tập trung vào giải pháp thực tế
+        - Dựa trên lịch sử hội thoại gần nhất để duy trì context
     """
-    user_text = _get_content(state["messages"][-1])
-    reply = llm.invoke([
-        {"role": "system", "content": (
-            "You are a purely logical assistant. Be factual, concise, step-by-step. "
-            "Avoid addressing emotions."
-        )},
-        {"role": "user", "content": user_text}
-    ])
+    
+    recent_history = get_recent_history(state["messages"], limit=4)
+    messages_for_llm = [{"role": "system", "content": (
+        "You are a purely logical assistant. Be factual, concise, step-by-step. "
+        "Avoid addressing emotions."
+    )}] + recent_history
+    reply = llm.invoke(messages_for_llm)
     return {"messages": [{"role": "assistant", "content": _get_content(reply)}]}
 
 # Xây dựng LangGraph workflow
@@ -183,7 +229,7 @@ def run_chatbot():
     while True:
         user_input = input("Message: ").strip()
         if user_input.lower() in {"exit", "quit"}:
-            print("Bye")
+            print("Bye!")
             break
 
         state["messages"] = state.get("messages", []) + [

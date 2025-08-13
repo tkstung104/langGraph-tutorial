@@ -112,7 +112,7 @@ graph = graph_builder.compile()
 
 def run_chatbot():
     state = {"messages": [], "message_type": None}
-
+    
     while True:
         user_input = input("Message: ")
         if user_input == "exit":
